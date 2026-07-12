@@ -1,0 +1,106 @@
+server:
+  host:
+  port: 8000
+  # A caching proxy does not accept large uploads; keep the default body limit.
+  body_limit: 0
+
+log:
+  file:
+    all: "logs/app.log"
+    err: "logs/err.log"
+  max_size: 5
+  max_backups: 100
+  max_age: 30
+  compress: true
+
+cache:
+  # On-disk blob store. Survives restarts: the index is rebuilt by scanning
+  # the .meta sidecars on startup, so CI runs share a warm cache.
+  storage:
+    dir: "./cache_data"
+    max_size: "50GB"          # soft cap; LFU/LRU eviction kicks in above this
+    max_age: "720h"           # hard retention cap (30d) regardless of freshness
+    caretaker_interval: "5m"
+
+  # Shared origin connection pool / timeouts (one transport for all upstreams).
+  upstream:
+    max_conns_per_host: 256
+    max_idle_conns_per_host: 64
+    idle_conn_timeout: "90s"
+    dial_timeout: "10s"
+    response_header_timeout: "30s"
+    follow_redirects: true
+    # When set, replaces the client's User-Agent on requests to the origin.
+    # Leave empty to forward each client's own UA unchanged.
+    # user_agent: "httpcached/1.0.0"
+
+  # Popularity filter: cold objects are streamed through without touching disk
+  # until they have been requested `min_hits` times. Keeps one-off downloads
+  # from evicting genuinely hot artefacts.
+  admission:
+    window_size: 100000       # max distinct keys tracked for popularity
+    default_min_hits: 2
+
+  # Fall-back policy when no rule matches. Rule policies inherit unset fields.
+  defaults:
+    cache: true
+    ttl: "24h"
+    revalidate: true
+    min_hits: 2
+    stale_if_error: true
+    max_object_size: "0"      # 0 = no per-object size cap
+
+  # First-match-wins. Match dimensions are URL-derivable (ext/path/host/
+  # upstream) so a policy is known before the origin is contacted.
+  rules:
+    # Immutable, content-addressed artefacts: cache on first sight, never
+    # revalidate, keep for a long time.
+    - name: immutable-artifacts
+      match:
+        ext: [deb, udeb, ddeb, rpm, apk, whl, egg, gz, xz, zst, bz2, tgz, jar, pkg, rock]
+      policy:
+        cache: true
+        immutable: true
+        ttl: "720h"
+        min_hits: 1
+
+    # Repository metadata / index files change in place: short TTL, always
+    # revalidate when stale (cheap 304s), cache immediately.
+    - name: repo-metadata
+      match:
+        path_regex: '(InRelease|Release(\.gpg)?|Packages(\.\w+)?|Sources(\.\w+)?|Contents-.*|repomd\.xml(\.\w+)?|.*\.(json|db|files|sqlite)(\.\w+)?)$'
+      policy:
+        cache: true
+        ttl: "5m"
+        revalidate: true
+        min_hits: 1
+
+    # Auth / token endpoints must never be cached.
+    - name: no-cache-dynamic
+      match:
+        path_regex: '(/token|/v2/auth|/login|session)'
+      policy:
+        cache: false
+
+  # Virtual hosts. The request Host selects a site; within a site the request
+  # path is longest-prefix matched against routes to pick the upstream. The
+  # matched prefix is stripped and joined onto the upstream base URL.
+  #   Host: mirror.local  GET /ubuntu/pool/m/foo.deb
+  #     -> http://archive.ubuntu.com/ubuntu/pool/m/foo.deb
+  sites:
+    - hosts: ["mirror.local", "127.0.0.1", "localhost"]
+      routes:
+        - { path: "/ubuntu", upstream: "http://archive.ubuntu.com/ubuntu" }
+        - { path: "/ubuntu-ports", upstream: "http://ports.ubuntu.com/ubuntu-ports" }
+        - { path: "/debian", upstream: "http://deb.debian.org/debian" }
+        - { path: "/debian-security", upstream: "http://security.debian.org/debian-security" }
+        - { path: "/epel", upstream: "https://dl.fedoraproject.org/pub/epel" }
+        - { path: "/centos", upstream: "https://mirror.stream.centos.org" }
+        - { path: "/alpine", upstream: "https://dl-cdn.alpinelinux.org/alpine" }
+        - { path: "/npm", upstream: "https://registry.npmjs.org" }
+        - { path: "/pypi", upstream: "https://files.pythonhosted.org" }
+
+    # A dedicated host can map its whole namespace to a single upstream.
+    - hosts: ["npm.local"]
+      routes:
+        - { path: "/", upstream: "https://registry.npmjs.org" }
