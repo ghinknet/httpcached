@@ -343,12 +343,41 @@ func applyStoredHeaders(c fiber.Ctx, h any) {
 	}
 }
 
+// singleValuedResponseHeaders are response fields that must never be merged
+// across origin header lines: comma-joining invalid duplicates corrupts the
+// value. This matters in practice because fasthttp's Peek returns the phantom
+// default "text/plain; charset=utf-8" for an unset Content-Type, so an Append
+// would prefix every body-less-header pass-through response with it — breaking
+// strict clients such as pip, which skips simple-index pages whose
+// Content-Type is not exactly "text/html". For these fields the last value
+// wins, matching typical proxy behaviour.
+var singleValuedResponseHeaders = map[string]struct{}{
+	"content-type":        {},
+	"content-disposition": {},
+	"content-language":    {},
+	"content-encoding":    {},
+	"content-range":       {},
+	"location":            {},
+	"etag":                {},
+	"last-modified":       {},
+	"expires":             {},
+	"retry-after":         {},
+	"date":                {},
+	"www-authenticate":    {},
+	"accept-ranges":       {},
+}
+
 // copyResponseHeaders forwards all origin headers except hop-by-hop and the
 // length/encoding headers fasthttp manages itself. Used for transparent
-// pass-through where we are not caching.
+// pass-through where we are not caching. Single-valued fields are copied with
+// Set (last value wins); only list-based fields are Append-ed.
 func copyResponseHeaders(c fiber.Ctx, h http.Header) {
 	for k, vs := range h {
 		if isHopByHop(k) || strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Transfer-Encoding") {
+			continue
+		}
+		if _, single := singleValuedResponseHeaders[strings.ToLower(k)]; single && len(vs) > 0 {
+			c.Set(k, vs[len(vs)-1])
 			continue
 		}
 		for _, v := range vs {

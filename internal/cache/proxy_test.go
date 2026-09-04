@@ -177,6 +177,32 @@ func TestRevalidation304(t *testing.T) {
 	}
 }
 
+// TestPassThroughContentType guards against fasthttp's phantom default
+// Content-Type ("text/plain; charset=utf-8") being comma-joined onto the real
+// value in pass-through mode. A strict client like pip rejects simple-index
+// pages unless Content-Type is exactly "text/html", so the first (PASS)
+// request must already carry the origin's header verbatim.
+func TestPassThroughContentType(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html></html>"))
+	}))
+	defer origin.Close()
+
+	s := newTestService(t, origin.URL, config.CacheConfig{
+		Admission: config.Admission{DefaultMinHits: 2},
+	})
+	app := testApp(s)
+
+	resp, _ := doGet(t, app, "/simple/pkg/", nil)
+	if got := resp.Header.Get(cacheHeader); got != "PASS" {
+		t.Fatalf("X-Cache = %q, want PASS", got)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "text/html" {
+		t.Fatalf("Content-Type = %q, want exactly text/html (phantom default was joined)", got)
+	}
+}
+
 func TestUnknownHostReturns404(t *testing.T) {
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
 	defer origin.Close()
