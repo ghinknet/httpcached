@@ -123,7 +123,7 @@ func (s *Store) refresh(key string, fetchedAt time.Time, ttl time.Duration) {
 	e := s.index[key]
 	if e != nil {
 		e.FetchedAt = fetchedAt
-		e.TTLNanos = ttl
+		e.TTLNanos = int64(ttl)
 	}
 	s.mu.Unlock()
 	if e != nil {

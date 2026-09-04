@@ -339,7 +339,7 @@ func buildEntry(key string, status int, h http.Header, size int64, pol Policy) *
 		ETag:         etag,
 		LastModified: lastMod,
 		FetchedAt:    now,
-		TTLNanos:     ttl,
+		TTLNanos:     int64(ttl),
 		Immutable:    pol.Immutable,
 		Hits:         1,
 		LastAccess:   now,

@@ -33,8 +33,11 @@ type Entry struct {
 	ETag         string            `json:"etag,omitempty"`
 	LastModified string            `json:"last_modified,omitempty"`
 	FetchedAt    time.Time         `json:"fetched_at"`
-	TTLNanos     time.Duration     `json:"ttl_ns"`
-	Immutable    bool              `json:"immutable,omitempty"`
+	// TTLNanos is the freshness lifetime in nanoseconds. Stored as a plain
+	// int64 rather than time.Duration so the .meta file survives encoding/
+	// json/v2, which has no default representation for time.Duration.
+	TTLNanos  int64  `json:"ttl_ns"`
+	Immutable bool   `json:"immutable,omitempty"`
 
 	// Access accounting; mutated under the store index lock and persisted
 	// best-effort (a stale Hits/LastAccess only nudges eviction ordering).
@@ -48,7 +51,7 @@ func (e *Entry) fresh(now time.Time) bool {
 	if e.Immutable {
 		return true
 	}
-	return now.Before(e.FetchedAt.Add(e.TTLNanos))
+	return now.Before(e.FetchedAt.Add(time.Duration(e.TTLNanos)))
 }
 
 // hardExpired reports whether the entry has outlived the absolute retention cap

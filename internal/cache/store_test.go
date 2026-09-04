@@ -36,7 +36,7 @@ func TestStoreCommitGet(t *testing.T) {
 	}
 	key := cacheKey("GET", "site", "up", "/a/b.deb", "")
 	body := []byte("hello world payload")
-	commitTestBlob(t, s, key, body, &Entry{Status: 200, TTLNanos: time.Hour})
+	commitTestBlob(t, s, key, body, &Entry{Status: 200, TTLNanos: int64(time.Hour)})
 
 	got := s.get(key)
 	if got == nil {
@@ -71,7 +71,7 @@ func TestStorePersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := cacheKey("GET", "site", "up", "/persist.deb", "")
-	commitTestBlob(t, s, key, []byte("persist me"), &Entry{Status: 200, TTLNanos: time.Hour})
+	commitTestBlob(t, s, key, []byte("persist me"), &Entry{Status: 200, TTLNanos: int64(time.Hour)})
 
 	// A fresh store over the same dir must rebuild the index from sidecars.
 	s2, err := newStore(dir, 0, 0)
@@ -137,9 +137,9 @@ func TestStoreEviction(t *testing.T) {
 	cold1 := cacheKey("GET", "s", "u", "/cold1", "")
 	cold2 := cacheKey("GET", "s", "u", "/cold2", "")
 
-	commitTestBlob(t, s, cold1, body, &Entry{Status: 200, TTLNanos: time.Hour})
-	commitTestBlob(t, s, hot, body, &Entry{Status: 200, TTLNanos: time.Hour})
-	commitTestBlob(t, s, cold2, body, &Entry{Status: 200, TTLNanos: time.Hour})
+	commitTestBlob(t, s, cold1, body, &Entry{Status: 200, TTLNanos: int64(time.Hour)})
+	commitTestBlob(t, s, hot, body, &Entry{Status: 200, TTLNanos: int64(time.Hour)})
+	commitTestBlob(t, s, cold2, body, &Entry{Status: 200, TTLNanos: int64(time.Hour)})
 
 	// Make "hot" clearly the most-used so eviction keeps it.
 	for i := 0; i < 5; i++ {
@@ -167,7 +167,7 @@ func TestStoreSweepExpired(t *testing.T) {
 	key := cacheKey("GET", "s", "u", "/old", "")
 	commitTestBlob(t, s, key, []byte("old data"), &Entry{
 		Status:    200,
-		TTLNanos:  time.Minute,
+		TTLNanos:  int64(time.Minute),
 		FetchedAt: time.Now().Add(-2 * time.Hour), // older than maxAge
 	})
 	if n := s.sweepExpired(time.Now()); n != 1 {
