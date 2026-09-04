@@ -12,7 +12,7 @@ import (
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/gofiber/utils/v2"
-	"go.gh.ink/json"
+	"go.gh.ink/json/v2"
 	"go.gh.ink/toolbox/fiber/v3/ip"
 	"go.uber.org/zap"
 )
@@ -37,8 +37,8 @@ func fiberAPP() *fiber.App {
 	}
 
 	app := fiber.New(fiber.Config{
-		JSONEncoder:     json.Marshal,
-		JSONDecoder:     json.Unmarshal,
+		JSONEncoder:     json.MarshalV1,
+		JSONDecoder:     json.UnmarshalV1,
 		ProxyHeader:     fiber.HeaderXForwardedFor,
 		StructValidator: &structValidator{validate: validator.New()},
 		BodyLimit:       bodyLimit,

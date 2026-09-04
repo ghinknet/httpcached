@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"go.gh.ink/json"
+	"go.gh.ink/json/v2"
 
 	"httpcached/internal/infra/logger"
 
@@ -329,7 +329,7 @@ func readMetaFile(path string) (*Entry, error) {
 		return nil, err
 	}
 	var e Entry
-	if err := json.Unmarshal(data, &e); err != nil {
+	if err = json.Unmarshal(data, &e); err != nil {
 		return nil, err
 	}
 	if e.Key == "" {
