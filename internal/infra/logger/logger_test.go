@@ -9,7 +9,7 @@ import (
 )
 
 // TestHelpers_NilSafe verifies the package-level helpers never panic when the
-// global logger L has not been initialized (e.g. before Init() or in tests).
+// global logger L has not been initialised (e.g. before Init() or in tests).
 func TestHelpers_NilSafe(t *testing.T) {
 	orig := L
 	L = nil

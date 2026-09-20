@@ -40,6 +40,11 @@ func main() {
 	sig := <-sigChan
 	logger.L.Info("received shutdown signal", zap.Any("signal", sig))
 
+	// Release clients waiting on the origin first: otherwise the drain window is
+	// spent on requests that can no longer be answered, and their fills are cut
+	// short instead of landing.
+	cache.StopServing()
+
 	// Graceful shutdown with 5 second timeout
 	if err := app.ShutdownWithTimeout(5 * time.Second); err != nil {
 		logger.L.Error("error during graceful shutdown", zap.Error(err))

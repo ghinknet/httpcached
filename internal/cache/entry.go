@@ -36,22 +36,41 @@ type Entry struct {
 	// TTLNanos is the freshness lifetime in nanoseconds. Stored as a plain
 	// int64 rather than time.Duration so the .meta file survives encoding/
 	// json/v2, which has no default representation for time.Duration.
-	TTLNanos  int64  `json:"ttl_ns"`
-	Immutable bool   `json:"immutable,omitempty"`
+	TTLNanos  int64 `json:"ttl_ns"`
+	Immutable bool  `json:"immutable,omitempty"`
 
 	// Access accounting; mutated under the store index lock and persisted
 	// best-effort (a stale Hits/LastAccess only nudges eviction ordering).
 	Hits       int64     `json:"hits"`
 	LastAccess time.Time `json:"last_access"`
+
+	// NotBefore is a revalidation pause taken after the origin failed a check:
+	// the entry may be served without asking again until then. It is deliberately
+	// never serialised — a restart must not resurrect a fabricated freshness, and
+	// a long outage must not be able to push the object's real age out of view
+	// (FetchedAt and TTLNanos stay untouched, so hardExpired still applies).
+	NotBefore time.Time `json:"-"`
 }
 
-// fresh reports whether the entry may be served without revalidation at now.
-// Immutable entries are always fresh until they are evicted.
-func (e *Entry) fresh(now time.Time) bool {
+// withinTTL is the pure freshness lifetime, ignoring any revalidation pause.
+// It decides how a served-from-disk response is labelled.
+func (e *Entry) withinTTL(now time.Time) bool {
 	if e.Immutable {
 		return true
 	}
 	return now.Before(e.FetchedAt.Add(time.Duration(e.TTLNanos)))
+}
+
+// fresh reports whether the entry may be served without revalidation at now:
+// either it is still inside its lifetime, or a failed validation bought a pause.
+func (e *Entry) fresh(now time.Time) bool {
+	return e.withinTTL(now) || now.Before(e.NotBefore)
+}
+
+// staleUntil is the instant past which the entry may no longer be served as a
+// stale-while-revalidate answer, however short the freshness lifetime was.
+func (e *Entry) staleUntil(window time.Duration) time.Time {
+	return e.FetchedAt.Add(time.Duration(e.TTLNanos) + window)
 }
 
 // hardExpired reports whether the entry has outlived the absolute retention cap

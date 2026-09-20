@@ -12,8 +12,11 @@ import (
 	"strings"
 	"time"
 
+	"httpcached/internal/infra/logger"
+
 	"github.com/gofiber/fiber/v3"
 	"github.com/valyala/fasthttp"
+	"go.uber.org/zap"
 )
 
 const cacheHeader = "X-Cache"
@@ -67,8 +70,12 @@ func (s *Service) handleProxy(c fiber.Ctx) error {
 	}
 
 	nq := normalizeQuery(query, pol.IgnoreQuery)
+	key := cacheKey(method, m.siteName, m.upstreamBase, decPath, nq)
+	if sig := varySignature(baseHeader, pol.Vary); sig != "" {
+		key = variantKey(key, sig)
+	}
 	r := &rctx{
-		key:       cacheKey(method, m.siteName, m.upstreamBase, decPath, nq),
+		key:       key,
 		method:    method,
 		originURL: originURL,
 		header:    baseHeader,
@@ -79,53 +86,317 @@ func (s *Service) handleProxy(c fiber.Ctx) error {
 	now := time.Now()
 	entry := s.store.get(r.key)
 
+	// A remembered 404: answer locally unless a real object has since landed.
+	if entry == nil && r.pol.NegativeTTL > 0 && s.negative.hit(r.key) {
+		s.stats.incHit()
+		c.Set(cacheHeader, "NEGATIVE")
+		return c.SendStatus(fiber.StatusNotFound)
+	}
+
 	// Range requests are only served from a full, fresh cache hit; otherwise we
 	// pass through to the origin rather than populate the cache from a partial
 	// response.
 	if r.rangeHdr != "" {
 		if entry != nil && entry.fresh(now) {
-			s.store.touch(r.key)
-			s.stats.incHit()
-			return s.serveBlob(c, r, entry, "HIT")
+			return s.serveCurrent(c, r, entry, now, false)
 		}
 		return s.passThrough(c, method, originURL, baseHeader)
 	}
 
 	if entry != nil {
-		s.store.touch(r.key)
 		if entry.fresh(now) {
-			s.stats.incHit()
-			return s.serveBlob(c, r, entry, "HIT")
+			return s.serveCurrent(c, r, entry, now, false)
 		}
-		if pol.Revalidate && (entry.ETag != "" || entry.LastModified != "") {
-			return s.revalidate(c, r, entry)
-		}
-		// Stale with no validators: refetch. Bypass admission — it is hot.
-		return s.fetch(c, r)
+		s.store.touch(r.key)
+		return s.serveStale(c, r, entry, now)
 	}
 
-	// Cold miss: only cache once the object proves popular.
+	// Cold miss: only cache once the object proves popular. The admission record
+	// is cleared by the downloader once the object actually lands, not here.
 	if !s.admission.admit(r.key, pol.MinHits) {
 		return s.passThrough(c, method, originURL, baseHeader)
 	}
-	s.admission.forget(r.key)
 	return s.fetch(c, r)
 }
 
-// fetch serves a miss (or stale refetch) through the single-flight downloader:
-// one origin connection, the body teed live to every concurrent requester.
-func (s *Service) fetch(c fiber.Ctx, r *rctx) error {
-	d := s.downloader.getOrCreate(r.key, r.method, r.originURL, r.header, r.pol)
+// serveStale answers a request for an entry whose freshness lifetime lapsed.
+//
+// With stale_while_revalidate the client is served the copy on disk at once and
+// a single background refresh is started, so an expiring hot key costs one
+// origin round trip total and no client waits for it. Without that budget the
+// caller blocks on the per-key gate in refreshNow, which still admits only one
+// origin request per expiry window.
+func (s *Service) serveStale(c fiber.Ctx, r *rctx, entry *Entry, now time.Time) error {
+	if r.pol.StaleWhileRevalidate > 0 && now.Before(entry.staleUntil(r.pol.StaleWhileRevalidate)) {
+		s.startBackgroundRefresh(r, entry)
+		s.stats.incStale()
+		return s.serveBlob(c, r, entry, "STALE")
+	}
+	return s.refreshNow(c, r, entry)
+}
 
+// startBackgroundRefresh queues one refresh for key off the request path. If a
+// refresh is already running (the gate is held) it does nothing: the caller is
+// about to serve the stale copy either way.
+func (s *Service) startBackgroundRefresh(r *rctx, entry *Entry) {
+	unlock, free := s.validating.TryLock(r.key)
+	if !free {
+		return
+	}
+	s.stats.incRefresh()
+	pol := r.pol
+	// refreshEntry clones the header before adding validators, so sharing it with
+	// a goroutine that outlives this request is safe and avoids copying a map per
+	// stale hit.
+	spec := fetchSpec{method: r.method, rawURL: r.originURL, header: r.header, pol: pol}
+	key := r.key
+	e := *entry
+	go func() {
+		defer unlock()
+		res := s.refreshEntry(key, &e, spec)
+		if res.outcome != refreshDead {
+			return
+		}
+		logger.Debug("background refresh failed", zap.String("key", key), zap.Error(res.err))
+		if pol.StaleIfError {
+			// Same pause as the blocking path: don't let every subsequent stale
+			// serve trigger another doomed round trip.
+			s.store.pause(key, time.Now().Add(failedValidationGrace))
+		}
+	}()
+}
+
+// refreshNow is the blocking refresh: it holds the per-key gate, so concurrent
+// clients for one expired key queue behind a single origin request instead of
+// each issuing their own conditional GET.
+func (s *Service) refreshNow(c fiber.Ctx, r *rctx, entry *Entry) error {
+	spec := fetchSpec{method: r.method, rawURL: r.originURL, header: r.header, pol: r.pol}
+
+	// A refresh is already streaming (possibly started by a background job):
+	// attach to it rather than validating again.
+	if d := s.downloader.join(r.key); d != nil {
+		return s.serveDownload(c, r, d)
+	}
+	return s.validateNow(c, r, entry, spec)
+}
+
+// validateNow holds the per-key gate for exactly one refresh attempt. The unlock
+// is deferred inside a helper so a panic anywhere below (recovered by fasthttp)
+// cannot leave the key gated forever.
+func (s *Service) validateNow(c fiber.Ctx, r *rctx, entry *Entry, spec fetchSpec) error {
+	unlock := s.validating.Lock(r.key)
+	type attempt struct {
+		res   refreshResult
+		fresh *Entry
+	}
+	out := &attempt{}
+	func() {
+		defer unlock()
+		// The previous gate holder may have refreshed this exact object for us.
+		if cur := s.store.get(r.key); cur != nil && cur.fresh(time.Now()) {
+			out.fresh = cur
+			return
+		}
+		out.res = s.refreshEntry(r.key, entry, spec)
+	}()
+
+	if out.fresh != nil {
+		return s.serveCurrent(c, r, out.fresh, time.Now(), false)
+	}
+	res := out.res
+	switch res.outcome {
+	case refreshedMeta:
+		// 304: the bytes on disk are current again. Re-read the entry — the copy
+		// this request came in with still carries the pre-refresh lifetime, and
+		// labelling from it would call a freshly validated object STALE.
+		cur := entry
+		if fresh := s.store.get(r.key); fresh != nil {
+			cur = fresh
+		}
+		return s.serveCurrent(c, r, cur, time.Now(), true)
+	case refreshedBody:
+		// The new bytes are already streaming through the shared download.
+		return s.fetch(c, r)
+	default: // refreshDead
+		if r.pol.StaleIfError {
+			if ok, serr := s.tryServeBlob(c, r, entry, "STALE"); ok || serr != nil {
+				s.stats.incStale()
+				s.store.pause(r.key, time.Now().Add(failedValidationGrace))
+				return serr
+			}
+		}
+		s.stats.incErrors()
+		if res.status >= http.StatusInternalServerError {
+			// Replay the origin's own verdict instead of inventing a 502: the
+			// status and Retry-After are what clients and CI runners back off on.
+			copyResponseHeaders(c, res.header)
+			c.Set(cacheHeader, "ERROR")
+			return c.SendStatus(res.status)
+		}
+		return fiberError(c, fiber.StatusBadGateway, "origin error: "+res.err.Error())
+	}
+}
+
+// serveCurrent streams the stored object and labels the answer by how current it
+// really is: HIT inside the freshness lifetime, REVALIDATED straight after a
+// validation, STALE when it is only being served because a failed revalidation
+// bought a pause. It also keeps the hit counters and the eviction accounting in
+// step with what the client was told.
+func (s *Service) serveCurrent(c fiber.Ctx, r *rctx, entry *Entry, now time.Time, validated bool) error {
+	label := "HIT"
+	switch {
+	case validated:
+		// A completed validation makes the answer current even where the
+		// lifetime itself is zero (an origin saying Cache-Control: no-cache).
+		label = "REVALIDATED"
+		s.stats.incRevalidated()
+	case !entry.withinTTL(now):
+		label = "STALE"
+		s.stats.incStale()
+	default:
+		s.stats.incHit()
+	}
+	s.store.touch(r.key)
+	return s.serveBlob(c, r, entry, label)
+}
+
+// failedValidationGrace is how long an entry may be served without revalidation
+// after the origin failed a validation attempt. It only applies to policies with
+// stale_if_error set, i.e. operators who already accepted a stale answer.
+const failedValidationGrace = 5 * time.Second
+
+// refreshOutcome says what a refresh decided about one key.
+type refreshOutcome int
+
+// refreshResult carries enough detail to answer the client faithfully: an
+// origin-side failure keeps its status and headers so they can be replayed
+// instead of being flattened into a 502 we invented.
+type refreshResult struct {
+	outcome refreshOutcome
+	status  int
+	header  http.Header
+	err     error
+}
+
+const (
+	refreshedBody refreshOutcome = iota // new content is streaming through the downloader
+	refreshedMeta                       // 304: the bytes on disk are current again
+	refreshDead                         // origin failed (transport error or 5xx)
+)
+
+// refreshEntry performs the actual origin round trip for one key. Callers must
+// hold the per-key gate so at most one of these runs per key.
+func (s *Service) refreshEntry(key string, entry *Entry, spec fetchSpec) refreshResult {
+	// A full-object download may still be streaming even though the gate is free
+	// again: the validation that adopted it released the gate as soon as the
+	// download was registered. Attaching costs nothing and avoids asking the
+	// origin a second time for bytes already on their way.
+	if d := s.downloader.join(key); d != nil {
+		d.release()
+		return refreshResult{outcome: refreshedBody}
+	}
+
+	if !spec.pol.Revalidate || (entry.ETag == "" && entry.LastModified == "") {
+		// Nothing to validate against: refetch the whole object. The download
+		// outlives this reference, so concurrent fetch() calls join it.
+		s.downloader.start(key, spec).release()
+		return refreshResult{outcome: refreshedBody}
+	}
+
+	h := spec.header.Clone()
+	if h == nil {
+		h = http.Header{}
+	}
+	if entry.ETag != "" {
+		h.Set("If-None-Match", entry.ETag)
+	}
+	if entry.LastModified != "" {
+		h.Set("If-Modified-Since", entry.LastModified)
+	}
+	spec.header = h
+
+	resp, err := s.upstream.Load().do(s.ctx, spec.method, spec.rawURL, h)
+	if err != nil {
+		return refreshResult{outcome: refreshDead, err: err}
+	}
+	switch {
+	case resp.StatusCode == http.StatusNotModified:
+		resp.Body.Close()
+		ttl := spec.pol.TTL
+		if spec.pol.RespectOrigin {
+			if d, ok := originMaxAge(resp.Header); ok {
+				ttl = d
+			}
+		}
+		s.store.refresh(key, time.Now(), ttl)
+		// Origin-side counter only: Revalidated is counted where a client is
+		// actually told so, so a background refresh cannot inflate hit_ratio.
+		s.stats.incNotModified()
+		return refreshResult{outcome: refreshedMeta, status: resp.StatusCode}
+
+	case resp.StatusCode >= http.StatusInternalServerError:
+		// A reachable origin that failed is an error too: without this the caller
+		// discards a perfectly usable copy on disk and returns 5xx.
+		res := refreshResult{outcome: refreshDead, status: resp.StatusCode, header: resp.Header.Clone(),
+			err: fmt.Errorf("origin status %d", resp.StatusCode)}
+		resp.Body.Close()
+		return res
+
+	default:
+		// Content changed (or an unexpected status): stream the response we
+		// already hold into the shared download instead of dropping it and
+		// requesting the object a second time.
+		spec.resp = resp
+		s.downloader.start(key, spec).release()
+		return refreshResult{outcome: refreshedBody, status: resp.StatusCode}
+	}
+}
+
+// fetch serves a miss (or a refetch) through the single-flight downloader: one
+// origin connection, the body teed live to every concurrent requester.
+func (s *Service) fetch(c fiber.Ctx, r *rctx) error {
+	// The object may have landed while this request waited behind a per-key gate
+	// or a slow client; check before paying for a second fetch.
+	if e := s.store.get(r.key); e != nil && e.fresh(time.Now()) {
+		// The store owns this key now; drop any pending popularity record so it
+		// cannot stay "admitted" forever without ever settling a download.
+		s.admission.forget(r.key)
+		return s.serveCurrent(c, r, e, time.Now(), false)
+	}
+	d := s.downloader.start(r.key, fetchSpec{
+		method: r.method,
+		rawURL: r.originURL,
+		header: r.header,
+		pol:    r.pol,
+	})
+	return s.serveDownload(c, r, d)
+}
+
+// serveDownload streams one shared download to this client. The download
+// reference transfers to the tailReader, which releases it once fasthttp
+// finishes (or aborts) the body.
+func (s *Service) serveDownload(c fiber.Ctx, r *rctx, d *download) error {
 	select {
 	case <-d.headerReady:
-	case <-s.ctx.Done():
+	case <-s.waitCtx.Done():
 		d.release()
 		return fiberError(c, fiber.StatusServiceUnavailable, "shutting down")
 	}
 
 	if d.headerErr != nil {
 		d.release()
+		if r.pol.StaleIfError {
+			if e := s.store.get(r.key); e != nil {
+				if ok, serr := s.tryServeBlob(c, r, e, "STALE"); ok || serr != nil {
+					s.stats.incStale()
+					// Pause revalidation: the next client would otherwise start
+					// the same failing fetch, one after another, for as long as
+					// the origin is down.
+					s.store.pause(r.key, time.Now().Add(failedValidationGrace))
+					return serr
+				}
+			}
+		}
 		return fiberError(c, fiber.StatusBadGateway, "origin error: "+d.headerErr.Error())
 	}
 
@@ -144,69 +415,51 @@ func (s *Service) fetch(c fiber.Ctx, r *rctx) error {
 	return c.SendStream(tr)
 }
 
-// revalidate handles a stale entry that carries validators: a conditional GET
-// refreshes its TTL on 304, falls back to a fresh fetch on change, and (when
-// allowed) serves the stale copy if the origin is unreachable.
-func (s *Service) revalidate(c fiber.Ctx, r *rctx, entry *Entry) error {
-	h := r.header.Clone()
-	if entry.ETag != "" {
-		h.Set("If-None-Match", entry.ETag)
+// serveBlob streams a cached object from disk, honouring a single byte range.
+// If the blob has vanished (evicted between lookup and open) it falls back to a
+// fresh fetch — or to a pass-through for a range request, which must never be
+// answered with the whole object.
+func (s *Service) serveBlob(c fiber.Ctx, r *rctx, entry *Entry, xcache string) error {
+	if ok, err := s.tryServeBlob(c, r, entry, xcache); ok || err != nil {
+		return err
 	}
-	if entry.LastModified != "" {
-		h.Set("If-Modified-Since", entry.LastModified)
+	s.store.dropIfSame(r.key, entry.FetchedAt)
+	if r.rangeHdr != "" {
+		return s.passThrough(c, r.method, r.originURL, r.header)
 	}
-
-	resp, err := s.upstream.Load().do(s.ctx, r.method, r.originURL, h)
-	if err != nil {
-		if r.pol.StaleIfError {
-			s.stats.incStale()
-			return s.serveBlob(c, r, entry, "STALE")
-		}
-		s.stats.incErrors()
-		return fiberError(c, fiber.StatusBadGateway, "origin unreachable: "+err.Error())
-	}
-
-	if resp.StatusCode == http.StatusNotModified {
-		resp.Body.Close()
-		ttl := r.pol.TTL
-		if r.pol.RespectOrigin {
-			if d, ok := originMaxAge(resp.Header); ok {
-				ttl = d
-			}
-		}
-		s.store.refresh(r.key, time.Now(), ttl)
-		s.stats.incRevalidated()
-		s.stats.incNotModified()
-		return s.serveBlob(c, r, entry, "REVALIDATED")
-	}
-
-	// Content changed (200) or unexpected status: re-fetch fresh through the
-	// coalescing downloader.
-	resp.Body.Close()
 	return s.fetch(c, r)
 }
 
-// serveBlob streams a cached object from disk, honouring a single byte range.
-// If the blob has vanished (evicted between lookup and open) it falls back to a
-// fresh fetch.
-func (s *Service) serveBlob(c fiber.Ctx, r *rctx, entry *Entry, xcache string) error {
-	f, err := s.store.openBlob(r.key)
-	if err != nil {
-		s.store.del(r.key)
-		return s.fetch(c, r)
+// tryServeBlob streams the stored object and reports whether it got far enough
+// to own the response. ok=false means the blob file is gone and the caller
+// should fetch from the origin instead.
+func (s *Service) tryServeBlob(c fiber.Ctx, r *rctx, entry *Entry, xcache string) (ok bool, err error) {
+	f, oerr := s.store.openBlob(r.key)
+	if oerr != nil {
+		return false, nil
+	}
+	// The file must be the object the metadata describes. A concurrent commit (or
+	// corruption) that left a different length behind would truncate or overrun the
+	// response, which apt/dnf report as a size mismatch — treat it as a lost blob.
+	if info, serr := f.Stat(); serr != nil || info.Size() != entry.Size {
+		f.Close()
+		return false, nil
 	}
 
 	applyStoredHeaders(c, entry)
 	c.Set(fiber.HeaderAcceptRanges, "bytes")
 	c.Set(cacheHeader, xcache)
-
-	if r.rangeHdr != "" {
-		return s.serveRange(c, f, entry, r.rangeHdr)
+	if xcache == "STALE" {
+		// RFC 9114 §4.2.4: a stale response must be labelled as such.
+		c.Set("Warning", `110 "Response is Stale"`)
 	}
 
+	if r.rangeHdr != "" {
+		return true, s.serveRange(c, f, entry, r.rangeHdr)
+	}
 	c.Status(entry.Status)
 	s.stats.addCacheBytes(entry.Size)
-	return c.SendStream(f, int(entry.Size)) // fasthttp closes f after writing
+	return true, c.SendStream(f, int(entry.Size)) // fasthttp closes f after writing
 }
 
 // serveRange serves a single byte range from an open blob file. Multi-range
@@ -267,6 +520,39 @@ func cacheKey(method, site, upstream, path, normQuery string) string {
 		_, _ = io.WriteString(h, part)
 		_, _ = h.Write([]byte{'\n'})
 	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// varySignature extracts the header values a policy declared as variants, in
+// canonical order. Because the result feeds the cache key, it also decides the
+// single-flight merge: two requests whose declared headers differ never share an
+// origin fetch, so a follower can never be served bytes produced for somebody
+// else's credential.
+func varySignature(h http.Header, names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, n := range names {
+		b.WriteString(n)
+		b.WriteByte(':')
+		b.WriteString(strings.Join(h.Values(n), ","))
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// variantKey folds a vary signature into an already-computed cache key. Keys are
+// only widened when a policy declares vary, so objects cached before the field
+// existed keep their identity.
+func variantKey(key, varySig string) string {
+	if varySig == "" {
+		return key
+	}
+	h := sha256.New()
+	_, _ = io.WriteString(h, key)
+	_, _ = h.Write([]byte{'\n'})
+	_, _ = io.WriteString(h, varySig)
 	return hex.EncodeToString(h.Sum(nil))
 }
 

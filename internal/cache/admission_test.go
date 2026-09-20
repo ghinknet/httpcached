@@ -25,7 +25,7 @@ func TestAdmissionThreshold(t *testing.T) {
 func TestAdmissionBounded(t *testing.T) {
 	const max = 100
 	a := newAdmissionFilter(max)
-	for i := 0; i < 10*max; i++ {
+	for i := range 10 * max {
 		a.admit(fmt.Sprintf("key-%d", i), 5)
 	}
 	a.mu.Lock()

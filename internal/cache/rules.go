@@ -2,7 +2,9 @@ package cache
 
 import (
 	"fmt"
+	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -21,6 +23,20 @@ type Policy struct {
 	StaleIfError  bool          // serve stale copy when revalidation fails
 	IgnoreQuery   bool          // drop the query string from the cache key
 	MaxObjectSize int64         // bytes; objects larger than this aren't cached
+	// StaleWhileRevalidate is how long past TTL an entry may still be served
+	// (labelled STALE) while one background refresh runs. It takes staleness
+	// off the request path, so an expiring hot key costs a single origin round
+	// trip instead of one conditional GET per client. 0 = disabled.
+	StaleWhileRevalidate time.Duration
+	// Vary lists request header names that take part in the cache key (and in
+	// the single-flight merge key), e.g. Authorization. Empty means one object
+	// per URL is shared by every client, which is what a package mirror wants
+	// and what a per-user endpoint must not do.
+	Vary []string
+	// NegativeTTL is how long a 404/410 from the origin is remembered for this
+	// key. 0 (the default) means every request for a missing object goes to the
+	// origin, which lets scanners and typos pass straight through the cache.
+	NegativeTTL time.Duration
 }
 
 // reqInfo carries the URL-derivable dimensions used for rule matching, all
@@ -97,7 +113,69 @@ func overlay(base Policy, pc config.PolicyConfig) Policy {
 	if pc.MaxObjectSize != "" {
 		p.MaxObjectSize = parseSizeOr(pc.MaxObjectSize, p.MaxObjectSize)
 	}
+	if pc.StaleWhileRevalidate != "" {
+		p.StaleWhileRevalidate = parseDurationOr(pc.StaleWhileRevalidate, p.StaleWhileRevalidate)
+	}
+	if pc.NegativeTTL != "" {
+		p.NegativeTTL = parseDurationOr(pc.NegativeTTL, p.NegativeTTL)
+	}
+	if pc.Vary != nil {
+		p.Vary = canonicalVary(pc.Vary)
+	}
 	return p
+}
+
+// canonicalVary normalises a vary list so the derived cache key is stable: the
+// names are canonicalised (so "authorisation" and "Authorisation" agree),
+// deduplicated and sorted (so order in the config does not fork the key).
+func canonicalVary(names []string) []string {
+	out := make([]string, 0, len(names))
+	seen := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		c := http.CanonicalHeaderKey(strings.TrimSpace(n))
+		if c == "" {
+			continue
+		}
+		if _, dup := seen[c]; dup {
+			continue
+		}
+		seen[c] = struct{}{}
+		out = append(out, c)
+	}
+	sort.Strings(out)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// validateVary rejects names that are not legal HTTP field-names (RFC 9110
+// token). Without it a typo like "X- Tenant" survives canonicalisation as a name
+// no client ever sends, which collapses every request back onto one variant —
+// the silent opposite of what vary is for.
+func validateVary(names []string) error {
+	for _, n := range names {
+		if !isHeaderFieldName(n) {
+			return fmt.Errorf("%q is not a valid header field-name", n)
+		}
+	}
+	return nil
+}
+
+func isHeaderFieldName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func toSet(vals []string, lower bool) map[string]struct{} {
@@ -114,10 +192,15 @@ func toSet(vals []string, lower bool) map[string]struct{} {
 	return m
 }
 
-// buildRuleSet compiles the configured rules. A bad path_regex is a fatal
-// configuration error (returned, not silently ignored).
+// buildRuleSet compiles the configured rules. A bad path_regex or a vary name
+// that is not a legal header field is a fatal configuration error (returned, not
+// silently ignored): a silently dropped vary entry would keep sharing one
+// object between credentials, which is the opposite of what it is for.
 func buildRuleSet(cfg config.CacheConfig) (*ruleSet, error) {
 	base := overlay(builtinDefaults(cfg.Admission.DefaultMinHits), cfg.Defaults)
+	if err := validateVary(base.Vary); err != nil {
+		return nil, fmt.Errorf("defaults: %w", err)
+	}
 
 	rs := &ruleSet{defaults: base, rules: make([]compiledRule, 0, len(cfg.Rules))}
 	for i, r := range cfg.Rules {
@@ -127,6 +210,13 @@ func buildRuleSet(cfg config.CacheConfig) (*ruleSet, error) {
 			hosts:     toSet(r.Match.Host, true),
 			upstreams: toSet(r.Match.Upstream, false),
 			policy:    overlay(base, r.Policy),
+		}
+		if err := validateVary(cr.policy.Vary); err != nil {
+			name := cr.name
+			if name == "" {
+				name = fmt.Sprintf("#%d", i)
+			}
+			return nil, fmt.Errorf("rule %s: %w", name, err)
 		}
 		if r.Match.PathRegex != "" {
 			re, err := regexp.Compile(r.Match.PathRegex)

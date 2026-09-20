@@ -49,6 +49,16 @@ cache:
     min_hits: 2
     stale_if_error: true
     max_object_size: "0"      # 0 = no per-object size cap
+    # Serve the copy on disk for this long *past* the TTL while one background
+    # refresh runs, instead of making clients wait on the origin. 0 = disabled
+    # (staleness then blocks the request path, still one round trip per key).
+    stale_while_revalidate: "0s"
+    # How long a 404/410 from the origin is remembered, so scanners and typo'd
+    # URLs stop passing straight through the cache. 0 = disabled.
+    negative_ttl: "0s"
+    # Request headers that take part in the cache key (and in the single-flight
+    # merge), e.g. ["Authorization"]. Unset = one shared object per URL.
+    # vary: []
 
   # First-match-wins. Match dimensions are URL-derivable (ext/path/host/
   # upstream) so a policy is known before the origin is contacted.
@@ -65,7 +75,9 @@ cache:
         min_hits: 1
 
     # Repository metadata / index files change in place: short TTL, always
-    # revalidate when stale (cheap 304s), cache immediately.
+    # revalidate when stale (cheap 304s), cache immediately. These are also the
+    # hottest keys in a mirror, so let one client pay for the refresh and serve
+    # the previous index (X-Cache: STALE, Warning: 110) to everyone else.
     - name: repo-metadata
       match:
         path_regex: '(InRelease|Release(\.gpg)?|Packages(\.\w+)?|Sources(\.\w+)?|Contents-.*|repomd\.xml(\.\w+)?|.*\.(json|db|files|sqlite)(\.\w+)?)$'
@@ -74,6 +86,7 @@ cache:
         ttl: "5m"
         revalidate: true
         min_hits: 1
+        stale_while_revalidate: "30s"
 
     # Auth / token endpoints must never be cached.
     - name: no-cache-dynamic
@@ -81,6 +94,10 @@ cache:
         path_regex: '(/token|/v2/auth|/login|session)'
       policy:
         cache: false
+
+    # If you must cache something that varies per caller, declare the headers
+    # that make it vary — otherwise one object is shared by every client:
+    #   policy: { vary: ["Authorization"], ttl: "60s" }
 
   # Virtual hosts. The request Host selects a site; within a site the request
   # path is longest-prefix matched against routes to pick the upstream. The

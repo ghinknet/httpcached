@@ -39,9 +39,10 @@ func isHopByHop(name string) bool {
 type upstreamClient struct {
 	client *http.Client
 	ua     string // when non-empty, overrides the UA sent to the origin
+	stats  *Stats // optional origin-side accounting
 }
 
-func buildUpstreamClient(cfg config.UpstreamConfig) *upstreamClient {
+func buildUpstreamClient(cfg config.UpstreamConfig, stats *Stats) *upstreamClient {
 	maxConns := cfg.MaxConnsPerHost
 	if maxConns <= 0 {
 		maxConns = 256
@@ -94,7 +95,7 @@ func buildUpstreamClient(cfg config.UpstreamConfig) *upstreamClient {
 			return nil
 		}
 	}
-	return &upstreamClient{client: c, ua: strings.TrimSpace(cfg.UserAgent)}
+	return &upstreamClient{client: c, ua: strings.TrimSpace(cfg.UserAgent), stats: stats}
 }
 
 // do issues a request to the origin. header should already be filtered
@@ -111,6 +112,12 @@ func (u *upstreamClient) do(ctx context.Context, method, rawURL string, header h
 	}
 	if u.ua != "" {
 		req.Header.Set("User-Agent", u.ua)
+	}
+	// Single choke point for every origin interaction, so this counter cannot
+	// miss a path: fetch, revalidation and pass-through all come through here.
+	// A followed redirect chain counts as the one logical fetch that started it.
+	if u.stats != nil {
+		u.stats.incOrigin(req.Header.Get("If-None-Match") != "" || req.Header.Get("If-Modified-Since") != "")
 	}
 	resp, err := u.client.Do(req)
 	if err != nil {
@@ -136,14 +143,14 @@ func (u *upstreamClient) closeIdle() {
 // no-store / no-cache map to a zero lifetime (always revalidate).
 func originMaxAge(h http.Header) (time.Duration, bool) {
 	if cc := h.Get("Cache-Control"); cc != "" {
-		for _, part := range strings.Split(cc, ",") {
+		for part := range strings.SplitSeq(cc, ",") {
 			part = strings.TrimSpace(strings.ToLower(part))
 			if part == "no-store" || part == "no-cache" {
 				return 0, true
 			}
 			for _, k := range []string{"s-maxage=", "max-age="} {
-				if strings.HasPrefix(part, k) {
-					if n, err := strconv.Atoi(strings.TrimPrefix(part, k)); err == nil {
+				if after, ok := strings.CutPrefix(part, k); ok {
+					if n, err := strconv.Atoi(after); err == nil {
 						if n < 0 {
 							n = 0
 						}
@@ -155,10 +162,7 @@ func originMaxAge(h http.Header) (time.Duration, bool) {
 	}
 	if exp := h.Get("Expires"); exp != "" {
 		if t, err := http.ParseTime(exp); err == nil {
-			d := time.Until(t)
-			if d < 0 {
-				d = 0
-			}
+			d := max(time.Until(t), 0)
 			return d, true
 		}
 	}

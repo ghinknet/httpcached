@@ -14,11 +14,19 @@ client ──HTTP──> GoFiber (fasthttp)  ──>  cache handler
    1. Host selects a site; longest-prefix path match selects an upstream
    2. Rules (ext / path / host / upstream) resolve a Policy (ttl, min_hits, ...)
    3. lookup:
-        fresh hit         → stream from disk            X-Cache: HIT
-        stale + validators → conditional GET (304/200)   X-Cache: REVALIDATED
+        fresh hit           → stream from disk             X-Cache: HIT
+        stale (within the  → stream the old copy at once, X-Cache: STALE + Warning: 110
+          stale_while_        one background refresh
+          revalidate budget)
+        stale (no budget)  → conditional GET (304/200)    X-Cache: REVALIDATED / MISS
+        remembered 404     → answered locally             X-Cache: NEGATIVE
         cold (< min_hits)  → pass-through, not cached     X-Cache: PASS
         admitted miss      → single-flight fetch + tee    X-Cache: MISS
 ```
+
+Concurrency: every origin round trip is gated per cache key. N clients hitting
+one cold or expired object cause **one** upstream request — including the
+conditional GET of a revalidation — and share its body as it streams.
 
 Storage: bodies live in sharded blob files (`blobs/ab/cd/<sha256>`); metadata is
 a JSON `.meta` sidecar next to each blob. Writes are atomic (temp file → fsync →
@@ -81,6 +89,9 @@ cache:
     revalidate: true
     min_hits: 2
     stale_if_error: true
+    stale_while_revalidate: "30s"  # serve the old copy while one refresh runs
+    negative_ttl: "10s"            # remember 404/410 so misses stop punching through
+    # vary: ["Authorization"]      # headers that fork the cache key
   rules:                     # first match wins
     - name: immutable-artifacts
       match: { ext: [deb, rpm, apk, whl, tgz, jar] }
@@ -112,13 +123,25 @@ cache:
 | `revalidate` | when stale, do a conditional GET (`If-None-Match` / `If-Modified-Since`) |
 | `min_hits` | requests before an object is admitted to disk (`1` = cache immediately) |
 | `respect_origin` | fold the origin's `Cache-Control` / `Expires` into the TTL |
-| `stale_if_error` | serve a stale copy if the origin is unreachable during revalidation |
+| `stale_if_error` | serve a stale copy if the origin fails — unreachable **or** answering 5xx |
+| `stale_while_revalidate` | grace period past the TTL during which the old copy is served immediately while one background refresh runs (`0` = staleness blocks the client) |
+| `negative_ttl` | how long a `404`/`410` from the origin is remembered, so repeat lookups for a missing object don't pass through (`0` = disabled) |
+| `vary` | request header names that take part in the cache key and the single-flight merge, e.g. `["Authorization"]`. Unset = one object per URL shared by every client |
 | `ignore_query` | drop the query string from the cache key |
 | `max_object_size` | objects larger than this are streamed through but not cached |
 
 ## Behaviour notes
 
 - Only `GET` is cached; other methods and no-cache policies are proxied verbatim.
+- **Per-key request coalescing.** An expired hot key costs one origin round trip,
+  not one per client: clients that arrive during a refresh either attach to the
+  running download or queue behind the key's gate. `stale_while_revalidate`
+  removes the queueing entirely by answering from disk.
+- A stale answer carries `X-Cache: STALE` and `Warning: 110 "Response is Stale"`.
+- A refresh failure with `stale_if_error` also pauses revalidation for that key
+  for a few seconds, so a dead origin is not re-asked once per client.
+- The fill is detached from the client: a browser that gives up halfway still
+  lands the object, and other clients keep streaming.
 - `Accept-Encoding` is not forwarded, so cached bodies are identity-encoded and
   safe to replay to any client.
 - Range requests are served from a fully-cached object (`206`); a range for an
@@ -131,16 +154,45 @@ cache:
 - Origin fetch failures are logged (with the URL and, for redirect loops, the
   full hop chain) in addition to the 502 body returned to the client.
 
+## Observability
+
+`GET /_cache/stats` reports both sides, because `hit_ratio` counts a revalidated
+object as a hit and cannot reveal a breakdown on its own:
+
+| field | meaning |
+|---|---|
+| `origin_requests` | every request that reached an origin (fetch, conditional GET, pass-through) |
+| `conditional_requests` | of those, the ones that carried a validator |
+| `coalesced_joins` | clients served by attaching to a download somebody else started |
+| `background_refreshes` | stale-while-revalidate refreshes started off the request path |
+| `origin_requests_per_client_request` | ~0 means the cache is absorbing the load; ~1 means it is being bypassed |
+
 ## Limitations
 
 - No Docker Registry v2 token-auth handshake (generic HTTP caching only — works
   for repos/registries that don't require a per-request token).
+- The origin's own `Vary` response header is stored but **not** applied at
+  lookup time; declare `vary` in the policy for anything per-caller (or set
+  `cache: false`).
+- A Range request does not attach to an in-flight full-object download; it issues
+  its own origin request. Segmented downloaders multiply upstream load.
 - Multi-range requests are served as their first range.
 - Admission uses an approximate LRU frequency filter (good enough to separate
   cold from hot).
+- No purge/ban API: after the origin changes an object, the stale copy can live
+  until its TTL expires.
 
 ## Development
 
 ```sh
 go test ./... -race      # unit + integration (single-flight, admission, range, persistence)
+
+# Documented-behaviour probe: turns every measured deviation (breakdown fan-out,
+# stale-serving, negative-cache leak) into a failure and runs the -race hunt.
+SF_STRICT=1 go test ./internal/cache/ -race -v
+
+# Concurrency/breakdown scenarios (S1..S32) with per-scenario origin counters:
+go test ./internal/cache/ -run 'TestS[0-9]' -v
 ```
+
+`TEST-REPORT-singleflight.md` records the measurements behind the design above.

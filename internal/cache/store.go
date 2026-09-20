@@ -3,6 +3,7 @@ package cache
 import (
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -59,17 +60,49 @@ func (s *Store) blobPath(key string) string {
 
 func (s *Store) metaPath(key string) string { return s.blobPath(key) + ".meta" }
 
+// sizeBudget is the total disk budget, used to refuse caching an object that
+// could never survive eviction.
+func (s *Store) sizeBudget() int64 { return s.maxSize }
+
+// dropIfSame removes key only while the indexed entry is the one described by
+// servedAt. serveBlob reaches this after failing to open a blob whose metadata it
+// had already read; a concurrent commit may have installed a different (valid)
+// object under the same key in the meantime, and that one must survive.
+func (s *Store) dropIfSame(key string, servedAt time.Time) {
+	s.mu.Lock()
+	e := s.index[key]
+	if e == nil || !e.FetchedAt.Equal(servedAt) {
+		s.mu.Unlock()
+		return
+	}
+	s.curSize -= e.Size
+	delete(s.index, key)
+	s.mu.Unlock()
+	_ = os.Remove(s.blobPath(key))
+	_ = os.Remove(s.metaPath(key))
+}
+
 // newTemp returns an open temp file under tmp/ for an in-progress download.
 func (s *Store) newTemp(key string) (*os.File, error) {
 	return os.CreateTemp(s.tmpDir, key+"-*")
 }
 
-// get returns the entry for key (or nil). The returned pointer is shared with
-// the index; only stat fields are mutated under lock via touch.
+// get returns a copy of the entry for key, or nil. The index mutates entries
+// in place (touch, refresh), so callers must never see the live object: the
+// copy is taken under the read lock, which is what makes unlocked reads such as
+// Entry.fresh safe. Header is shared but immutable after commit.
 func (s *Store) get(key string) *Entry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.index[key]
+	e := s.index[key]
+	if e == nil {
+		return nil
+	}
+	cp := *e
+	if e.Header != nil {
+		cp.Header = maps.Clone(e.Header)
+	}
+	return &cp
 }
 
 // touch bumps access accounting to bias eviction toward keeping hot objects.
@@ -117,17 +150,44 @@ func (s *Store) commit(e *Entry, tmpBlobPath string) error {
 }
 
 // refresh updates the metadata of an existing entry in place (used after a 304
-// revalidation to extend freshness without rewriting the body).
+// revalidation to extend freshness without rewriting the body). The sidecar is
+// serialised under the index lock — the entry is live, so reading it after
+// Unlock would race with touch and with the next refresh.
 func (s *Store) refresh(key string, fetchedAt time.Time, ttl time.Duration) {
 	s.mu.Lock()
-	e := s.index[key]
-	if e != nil {
+	var (
+		data []byte
+		err  error
+	)
+	if e := s.index[key]; e != nil {
 		e.FetchedAt = fetchedAt
 		e.TTLNanos = int64(ttl)
+		data, err = marshalEntry(e)
 	}
 	s.mu.Unlock()
-	if e != nil {
-		_ = writeMetaFile(s.metaPath(key), e)
+	if data == nil || err != nil {
+		return
+	}
+	_ = writeMetaBytes(s.metaPath(key), data)
+}
+
+// pause excuses an entry from revalidation until the given instant. It is the
+// stale_if_error back-off after a failed validation: without it every client
+// that arrives during an origin outage queues on the key's gate in turn and
+// re-issues the request that just failed.
+//
+// It touches nothing that is persisted, and never pauses an entry whose lifetime
+// came from the origin itself (ttl 0, i.e. Cache-Control: no-cache), because for
+// those a per-request validation is the contract.
+func (s *Store) pause(key string, until time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.index[key]
+	if e == nil || e.TTLNanos <= 0 || e.Immutable {
+		return
+	}
+	if until.After(e.NotBefore) {
+		e.NotBefore = until
 	}
 }
 
@@ -141,6 +201,25 @@ func (s *Store) del(key string) {
 	s.mu.Unlock()
 	_ = os.Remove(s.blobPath(key))
 	_ = os.Remove(s.metaPath(key))
+}
+
+// delIf removes key only while the index still holds the exact entry captured
+// by the caller. Sweep and eviction decide victims outside the lock; without
+// this they can delete an object that a concurrent fetch has just committed
+// (losing a fresh blob) and subtract a size that was already accounted for.
+func (s *Store) delIf(key string, want *Entry) bool {
+	s.mu.Lock()
+	e := s.index[key]
+	if e == nil || e != want {
+		s.mu.Unlock()
+		return false
+	}
+	s.curSize -= e.Size
+	delete(s.index, key)
+	s.mu.Unlock()
+	_ = os.Remove(s.blobPath(key))
+	_ = os.Remove(s.metaPath(key))
+	return true
 }
 
 func (s *Store) size() int64 {
@@ -161,18 +240,25 @@ func (s *Store) sweepExpired(now time.Time) int {
 	if s.maxAge <= 0 {
 		return 0
 	}
-	var victims []string
+	type victim struct {
+		key string
+		e   *Entry
+	}
+	var victims []victim
 	s.mu.RLock()
 	for k, e := range s.index {
 		if e.hardExpired(now, s.maxAge) {
-			victims = append(victims, k)
+			victims = append(victims, victim{k, e})
 		}
 	}
 	s.mu.RUnlock()
-	for _, k := range victims {
-		s.del(k)
+	var removed int
+	for _, v := range victims {
+		if s.delIf(v.key, v.e) {
+			removed++
+		}
 	}
-	return len(victims)
+	return removed
 }
 
 // evictToSize evicts least-valuable entries (fewest hits, then least recently
@@ -188,13 +274,14 @@ func (s *Store) evictToSize() int {
 	}
 	type cand struct {
 		key        string
+		e          *Entry
 		size       int64
 		hits       int64
 		lastAccess time.Time
 	}
 	cands := make([]cand, 0, len(s.index))
 	for k, e := range s.index {
-		cands = append(cands, cand{k, e.Size, e.Hits, e.LastAccess})
+		cands = append(cands, cand{k, e, e.Size, e.Hits, e.LastAccess})
 	}
 	target := s.curSize - s.maxSize
 	s.mu.RUnlock()
@@ -212,9 +299,12 @@ func (s *Store) evictToSize() int {
 		if reclaimed >= target {
 			break
 		}
-		s.del(c.key)
-		reclaimed += c.size
-		evicted++
+		// Pointer-matched: a candidate replaced by a concurrent commit keeps its
+		// new content, and reclaimed only counts what we actually removed.
+		if s.delIf(c.key, c.e) {
+			reclaimed += c.size
+			evicted++
+		}
 	}
 	return evicted
 }
@@ -293,11 +383,13 @@ func metaKey(name string) (string, bool) {
 	return "", false
 }
 
-func writeMetaFile(path string, e *Entry) error {
-	data, err := json.Marshal(e)
-	if err != nil {
-		return err
-	}
+// marshalEntry serialises an entry. Callers holding the index lock must pass a
+// live entry only while they still hold it; callers outside the lock must pass
+// an object nobody else can reach.
+func marshalEntry(e *Entry) ([]byte, error) { return json.Marshal(e) }
+
+// writeMetaBytes writes data as path's .meta sidecar atomically.
+func writeMetaBytes(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -321,6 +413,14 @@ func writeMetaFile(path string, e *Entry) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+func writeMetaFile(path string, e *Entry) error {
+	data, err := marshalEntry(e)
+	if err != nil {
+		return err
+	}
+	return writeMetaBytes(path, data)
 }
 
 func readMetaFile(path string) (*Entry, error) {

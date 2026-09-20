@@ -84,6 +84,19 @@ type PolicyConfig struct {
 	// MaxObjectSize: post-response guard. Objects whose body exceeds this are
 	// streamed through without being cached (e.g. "2GB"). Empty = no limit.
 	MaxObjectSize string `mapstructure:"max_object_size"`
+	// StaleWhileRevalidate: how long past the TTL a copy may still be served
+	// (labelled STALE, with a Warning header) while one background refresh
+	// runs, e.g. "60s". Empty/0 = staleness blocks the request path.
+	StaleWhileRevalidate string `mapstructure:"stale_while_revalidate"`
+	// Vary: request header names that take part in the cache key, e.g.
+	// ["Authorization"]. Unset means one object per URL is shared by every
+	// client — correct for package mirrors, wrong for per-user endpoints, which
+	// should be cache:false instead. Names are matched case-insensitively;
+	// Accept-Encoding/Host have no effect (bodies are stored identity-encoded).
+	Vary []string `mapstructure:"vary"`
+	// NegativeTTL: how long a 404/410 from the origin is remembered, e.g. "30s".
+	// Empty/0 disables it, so every request for a missing object goes upstream.
+	NegativeTTL string `mapstructure:"negative_ttl"`
 }
 
 // RuleConfig is one entry of the first-match-wins rule list.

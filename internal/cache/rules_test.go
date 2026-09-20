@@ -7,9 +7,6 @@ import (
 	"httpcached/internal/infra/config"
 )
 
-func boolp(b bool) *bool { return &b }
-func intp(i int) *int    { return &i }
-
 func testRuleConfig() config.CacheConfig {
 	return config.CacheConfig{
 		Admission: config.Admission{DefaultMinHits: 2},
@@ -20,17 +17,17 @@ func testRuleConfig() config.CacheConfig {
 			{
 				Name:   "immutable",
 				Match:  config.MatchConfig{Ext: []string{"deb", "rpm", "tgz"}},
-				Policy: config.PolicyConfig{Immutable: boolp(true), TTL: "720h", MinHits: intp(1)},
+				Policy: config.PolicyConfig{Immutable: new(true), TTL: "720h", MinHits: new(1)},
 			},
 			{
 				Name:   "metadata",
 				Match:  config.MatchConfig{PathRegex: `(InRelease|Packages(\.\w+)?)$`},
-				Policy: config.PolicyConfig{TTL: "5m", Revalidate: boolp(true), MinHits: intp(1)},
+				Policy: config.PolicyConfig{TTL: "5m", Revalidate: new(true), MinHits: new(1)},
 			},
 			{
 				Name:   "nocache",
 				Match:  config.MatchConfig{PathRegex: `/v2/auth`},
-				Policy: config.PolicyConfig{Cache: boolp(false)},
+				Policy: config.PolicyConfig{Cache: new(false)},
 			},
 		},
 	}

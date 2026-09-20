@@ -1,7 +1,6 @@
 package cache
 
 import (
-	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -24,13 +23,12 @@ func newTestService(t *testing.T, originURL string, cfg config.CacheConfig) *Ser
 		Hosts:  []string{"example.com"},
 		Routes: []config.RouteConfig{{Path: "/", Upstream: originURL}},
 	}}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	s := &Service{ctx: ctx, cancel: cancel, store: store, stats: &Stats{}, admission: newAdmissionFilter(cfg.Admission.WindowSize)}
-	if err := s.rebuild(cfg); err != nil {
+	// Same constructor production uses, minus starting the caretaker ticker.
+	s, err := newService(cfg, store)
+	if err != nil {
 		t.Fatal(err)
 	}
-	s.downloader = newDownloader(store, func() *upstreamClient { return s.upstream.Load() }, ctx, s.stats)
+	t.Cleanup(s.stop)
 	return s
 }
 
@@ -61,9 +59,9 @@ func doGet(t *testing.T, app *fiber.App, path string, headers map[string]string)
 // request is a pass-through (PASS), the second populates the cache (MISS), and
 // the third is served from disk (HIT) without touching the origin.
 func TestAdmissionFlow(t *testing.T) {
-	var hits int32
+	var hits atomic.Int32
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		atomic.AddInt32(&hits, 1)
+		hits.Add(1)
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = w.Write([]byte("COLD-DATA"))
 	}))
@@ -85,7 +83,7 @@ func TestAdmissionFlow(t *testing.T) {
 			t.Fatalf("request %d: body = %q", i+1, body)
 		}
 	}
-	if h := atomic.LoadInt32(&hits); h != 2 {
+	if h := hits.Load(); h != 2 {
 		t.Fatalf("origin hit %d times, want 2 (PASS + MISS, HIT served from cache)", h)
 	}
 }
@@ -93,9 +91,9 @@ func TestAdmissionFlow(t *testing.T) {
 // TestImmutableImmediateCache verifies a rule with min_hits=1 caches on the
 // first request (no warm-up needed for content-addressed artefacts).
 func TestImmutableImmediateCache(t *testing.T) {
-	var hits int32
+	var hits atomic.Int32
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		atomic.AddInt32(&hits, 1)
+		hits.Add(1)
 		_, _ = w.Write([]byte("0123456789"))
 	}))
 	defer origin.Close()
@@ -105,7 +103,7 @@ func TestImmutableImmediateCache(t *testing.T) {
 		Rules: []config.RuleConfig{{
 			Name:   "immutable",
 			Match:  config.MatchConfig{Ext: []string{"deb"}},
-			Policy: config.PolicyConfig{Immutable: boolp(true), TTL: "720h", MinHits: intp(1)},
+			Policy: config.PolicyConfig{Immutable: new(true), TTL: "720h", MinHits: new(1)},
 		}},
 	})
 	app := testApp(s)
@@ -116,7 +114,7 @@ func TestImmutableImmediateCache(t *testing.T) {
 	if resp, body := doGet(t, app, "/pkg.deb", nil); resp.Header.Get(cacheHeader) != "HIT" || string(body) != "0123456789" {
 		t.Fatalf("second deb request X-Cache = %q body = %q", resp.Header.Get(cacheHeader), body)
 	}
-	if h := atomic.LoadInt32(&hits); h != 1 {
+	if h := hits.Load(); h != 1 {
 		t.Fatalf("origin hit %d times, want 1", h)
 	}
 
@@ -155,7 +153,7 @@ func TestRevalidation304(t *testing.T) {
 		Rules: []config.RuleConfig{{
 			Name:   "metadata",
 			Match:  config.MatchConfig{PathRegex: `/meta$`},
-			Policy: config.PolicyConfig{TTL: "30ms", Revalidate: boolp(true), MinHits: intp(1)},
+			Policy: config.PolicyConfig{TTL: "30ms", Revalidate: new(true), MinHits: new(1)},
 		}},
 	})
 	app := testApp(s)

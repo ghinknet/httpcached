@@ -19,7 +19,25 @@ type Stats struct {
 	Expired         atomic.Int64
 	BytesFromCache  atomic.Int64
 	BytesFromOrigin atomic.Int64
+
+	// Origin-side accounting. Hits and misses describe what the *client* saw;
+	// without these two counters a key that breaks through to the origin on
+	// every request still reports a ~1.0 hit ratio, because REVALIDATED is
+	// served from disk and therefore counted as a hit.
+	OriginRequests      atomic.Int64 // every request that reached the origin
+	ConditionalRequests atomic.Int64 // origin requests carrying validators
+	CoalescedJoins      atomic.Int64 // requests served by an already in-flight download
+	BackgroundRefreshes atomic.Int64 // SWR refreshes started off the request path
 }
+
+func (s *Stats) incOrigin(conditional bool) {
+	s.OriginRequests.Add(1)
+	if conditional {
+		s.ConditionalRequests.Add(1)
+	}
+}
+func (s *Stats) incCoalesced() { s.CoalescedJoins.Add(1) }
+func (s *Stats) incRefresh()   { s.BackgroundRefreshes.Add(1) }
 
 func (s *Stats) incRequests()           { s.Requests.Add(1) }
 func (s *Stats) incHit()                { s.Hits.Add(1) }
@@ -53,31 +71,51 @@ type snapshot struct {
 	HitRatio        float64 `json:"hit_ratio"`
 	Entries         int     `json:"entries"`
 	DiskBytes       int64   `json:"disk_bytes"`
+
+	OriginRequests      int64   `json:"origin_requests"`
+	ConditionalRequests int64   `json:"conditional_requests"`
+	CoalescedJoins      int64   `json:"coalesced_joins"`
+	BackgroundRefreshes int64   `json:"background_refreshes"`
+	OriginPerRequest    float64 `json:"origin_requests_per_client_request"`
 }
 
 func (s *Stats) snapshot(store *Store) snapshot {
+	// hit_ratio is "share of served requests whose bytes came off disk", so a
+	// revalidated hit counts as a hit. Read it together with origin_requests:
+	// a high ratio plus one origin request per client request means the cache
+	// is being broken through, which these counters exist to make visible.
 	hits := s.Hits.Load() + s.Revalidated.Load()
 	served := hits + s.Misses.Load() + s.Pass.Load()
 	var ratio float64
 	if served > 0 {
 		ratio = float64(hits) / float64(served)
 	}
+	origin := s.OriginRequests.Load()
+	var originPerReq float64
+	if req := s.Requests.Load(); req > 0 {
+		originPerReq = float64(origin) / float64(req)
+	}
 	return snapshot{
-		Requests:        s.Requests.Load(),
-		Hits:            s.Hits.Load(),
-		Misses:          s.Misses.Load(),
-		Pass:            s.Pass.Load(),
-		Revalidated:     s.Revalidated.Load(),
-		NotModified:     s.NotModified.Load(),
-		Stale:           s.Stale.Load(),
-		Errors:          s.Errors.Load(),
-		Stored:          s.Stored.Load(),
-		Evictions:       s.Evictions.Load(),
-		Expired:         s.Expired.Load(),
-		BytesFromCache:  s.BytesFromCache.Load(),
-		BytesFromOrigin: s.BytesFromOrigin.Load(),
-		HitRatio:        ratio,
-		Entries:         store.count(),
-		DiskBytes:       store.size(),
+		Requests:            s.Requests.Load(),
+		Hits:                s.Hits.Load(),
+		Misses:              s.Misses.Load(),
+		Pass:                s.Pass.Load(),
+		Revalidated:         s.Revalidated.Load(),
+		NotModified:         s.NotModified.Load(),
+		Stale:               s.Stale.Load(),
+		Errors:              s.Errors.Load(),
+		Stored:              s.Stored.Load(),
+		Evictions:           s.Evictions.Load(),
+		Expired:             s.Expired.Load(),
+		BytesFromCache:      s.BytesFromCache.Load(),
+		BytesFromOrigin:     s.BytesFromOrigin.Load(),
+		HitRatio:            ratio,
+		Entries:             store.count(),
+		DiskBytes:           store.size(),
+		OriginRequests:      origin,
+		ConditionalRequests: s.ConditionalRequests.Load(),
+		CoalescedJoins:      s.CoalescedJoins.Load(),
+		BackgroundRefreshes: s.BackgroundRefreshes.Load(),
+		OriginPerRequest:    originPerReq,
 	}
 }

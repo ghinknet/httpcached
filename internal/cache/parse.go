@@ -43,8 +43,8 @@ func parseSize(s string) (int64, error) {
 		return 0, nil
 	}
 	for _, u := range sizeUnits {
-		if strings.HasSuffix(s, u.suffix) {
-			num := strings.TrimSpace(strings.TrimSuffix(s, u.suffix))
+		if before, ok := strings.CutSuffix(s, u.suffix); ok {
+			num := strings.TrimSpace(before)
 			val, err := strconv.ParseFloat(num, 64)
 			if err != nil {
 				return 0, fmt.Errorf("invalid size %q: %w", s, err)

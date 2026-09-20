@@ -142,7 +142,7 @@ func TestStoreEviction(t *testing.T) {
 	commitTestBlob(t, s, cold2, body, &Entry{Status: 200, TTLNanos: int64(time.Hour)})
 
 	// Make "hot" clearly the most-used so eviction keeps it.
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		s.touch(hot)
 	}
 

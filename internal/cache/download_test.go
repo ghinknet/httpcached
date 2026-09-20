@@ -21,10 +21,10 @@ func testDownloader(t *testing.T) (*downloader, *Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	up := buildUpstreamClient(config.UpstreamConfig{})
+	up := buildUpstreamClient(config.UpstreamConfig{}, &Stats{})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	dl := newDownloader(store, func() *upstreamClient { return up }, ctx, &Stats{})
+	dl := newDownloader(store, func() *upstreamClient { return up }, ctx, ctx, &Stats{})
 	return dl, store
 }
 
@@ -32,13 +32,13 @@ func testDownloader(t *testing.T) (*downloader, *Store) {
 // for the same uncached object cause exactly ONE origin fetch, and every
 // requester receives the full, identical body.
 func TestSingleFlightCoalescing(t *testing.T) {
-	var hits int32
+	var hits atomic.Int32
 	body := make([]byte, 200*1024)
 	for i := range body {
 		body[i] = byte(i % 251)
 	}
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		atomic.AddInt32(&hits, 1)
+		hits.Add(1)
 		time.Sleep(50 * time.Millisecond) // widen the in-flight window
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.WriteHeader(200)
@@ -55,12 +55,10 @@ func TestSingleFlightCoalescing(t *testing.T) {
 	results := make(chan []byte, N)
 	errs := make(chan error, N)
 	var wg sync.WaitGroup
-	for i := 0; i < N; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range N {
+		wg.Go(func() {
 			<-start
-			d := dl.getOrCreate(key, "GET", origin.URL+"/file", http.Header{}, pol)
+			d := dl.start(key, fetchSpec{method: "GET", rawURL: origin.URL + "/file", header: http.Header{}, pol: pol})
 			<-d.headerReady
 			tr := d.newTailReader()
 			data, err := io.ReadAll(tr)
@@ -70,7 +68,7 @@ func TestSingleFlightCoalescing(t *testing.T) {
 				return
 			}
 			results <- data
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()
@@ -90,7 +88,7 @@ func TestSingleFlightCoalescing(t *testing.T) {
 	if got != N {
 		t.Fatalf("got %d responses, want %d", got, N)
 	}
-	if h := atomic.LoadInt32(&hits); h != 1 {
+	if h := hits.Load(); h != 1 {
 		t.Fatalf("origin was hit %d times, want exactly 1", h)
 	}
 
@@ -109,7 +107,7 @@ func TestDownloadNonCacheableStatus(t *testing.T) {
 
 	dl, store := testDownloader(t)
 	key := cacheKey("GET", "s", "u", "/missing", "")
-	d := dl.getOrCreate(key, "GET", origin.URL+"/missing", http.Header{}, Policy{Cache: true, TTL: time.Hour, MinHits: 1})
+	d := dl.start(key, fetchSpec{method: "GET", rawURL: origin.URL + "/missing", header: http.Header{}, pol: Policy{Cache: true, TTL: time.Hour, MinHits: 1}})
 	<-d.headerReady
 	if d.status != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", d.status)
@@ -130,7 +128,7 @@ func TestDownloadOriginError(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := cacheKey("GET", "s", "u", "/err", "")
-	d := dl.getOrCreate(key, "GET", bad, http.Header{}, Policy{Cache: true, TTL: time.Hour, MinHits: 1})
+	d := dl.start(key, fetchSpec{method: "GET", rawURL: bad, header: http.Header{}, pol: Policy{Cache: true, TTL: time.Hour, MinHits: 1}})
 	<-d.headerReady
 	if d.headerErr == nil || d.status != 0 {
 		t.Fatalf("expected origin error with status 0, got status=%d headerErr=%v", d.status, d.headerErr)
